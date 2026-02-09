@@ -3,7 +3,10 @@ RAG engine: loads the channel-definitions PDF into a Chroma vector store
 and exposes a retrieval-augmented QA chain using LCEL.
 """
 
+import hashlib
+import json
 import os
+import shutil
 from pathlib import Path
 from operator import itemgetter
 
@@ -30,20 +33,53 @@ def load_and_split_pdf(pdf_path: str = PDF_PATH):
     return splitter.split_documents(pages)
 
 
-def build_vectorstore(docs, persist_dir: str = CHROMA_DIR):
+def _pdf_hash(pdf_path: str) -> str:
+    """Return MD5 hex digest of the PDF file for change detection."""
+    h = hashlib.md5()
+    with open(pdf_path, "rb") as f:
+        for chunk in iter(lambda: f.read(8192), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _needs_reindex(persist_dir: str, pdf_path: str) -> bool:
+    """Check if the PDF changed since last indexing."""
+    meta_file = Path(persist_dir) / "_pdf_hash.json"
+    current_hash = _pdf_hash(pdf_path)
+    if meta_file.exists():
+        stored = json.loads(meta_file.read_text())
+        if stored.get("hash") == current_hash:
+            return False
+    return True
+
+
+def _save_index_meta(persist_dir: str, pdf_path: str):
+    meta_file = Path(persist_dir) / "_pdf_hash.json"
+    meta_file.write_text(json.dumps({"hash": _pdf_hash(pdf_path)}))
+
+
+def build_vectorstore(docs, persist_dir: str = CHROMA_DIR, pdf_path: str = PDF_PATH):
     embeddings = OpenAIEmbeddings(model="text-embedding-3-small")
-    if Path(persist_dir).exists():
+
+    # Reuse existing index only if the PDF hasn't changed
+    if Path(persist_dir).exists() and not _needs_reindex(persist_dir, pdf_path):
         vectorstore = Chroma(
             persist_directory=persist_dir,
             embedding_function=embeddings,
         )
         if vectorstore._collection.count() > 0:
             return vectorstore
+
+    # PDF changed or no index yet — rebuild
+    if Path(persist_dir).exists():
+        shutil.rmtree(persist_dir)
+
     vectorstore = Chroma.from_documents(
         docs,
         embedding=embeddings,
         persist_directory=persist_dir,
     )
+    _save_index_meta(persist_dir, pdf_path)
     return vectorstore
 
 
